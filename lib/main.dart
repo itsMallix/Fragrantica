@@ -3,8 +3,10 @@ import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'image_link_loader.dart';
 import 'image_merger.dart';
 import 'image_saver.dart';
 
@@ -97,6 +99,15 @@ class _MergePageState extends State<MergePage> {
   HeaderTransform _headerTransform = const HeaderTransform();
   bool _headerInteracting = false;
   bool _exporting = false;
+  final TextEditingController _headerLinkController = TextEditingController();
+  bool _loadingHeaderLink = false;
+  int _headerLoadGeneration = 0;
+
+  @override
+  void dispose() {
+    _headerLinkController.dispose();
+    super.dispose();
+  }
 
   Future<void> _pick({required bool isHeader}) async {
     try {
@@ -117,6 +128,8 @@ class _MergePageState extends State<MergePage> {
       if (!mounted) return;
       setState(() {
         if (isHeader) {
+          _headerLoadGeneration++;
+          _loadingHeaderLink = false;
           _header = picked;
           _headerTransform =
               HeaderTransform.initial(picked.width, picked.height);
@@ -129,9 +142,69 @@ class _MergePageState extends State<MergePage> {
     }
   }
 
+  Future<void> _loadHeaderFromLink([String? overrideUrl]) async {
+    if (_loadingHeaderLink) return;
+    final raw = (overrideUrl ?? _headerLinkController.text).trim();
+    if (raw.isEmpty) {
+      _toast('Tempel link Pinterest atau URL gambar terlebih dahulu');
+      return;
+    }
+
+    final generation = ++_headerLoadGeneration;
+    setState(() => _loadingHeaderLink = true);
+    try {
+      final loaded = await loadImageFromLink(raw);
+      final size = await readImageSize(loaded.bytes);
+      if (!mounted || generation != _headerLoadGeneration) return;
+      final picked = _Picked(
+        loaded.bytes,
+        loaded.name,
+        size.width,
+        size.height,
+      );
+      setState(() {
+        _header = picked;
+        _headerTransform =
+            HeaderTransform.initial(picked.width, picked.height);
+        _loadingHeaderLink = false;
+      });
+      _headerLinkController.clear();
+      FocusManager.instance.primaryFocus?.unfocus();
+      _toast('Gambar header berhasil diambil');
+    } on ImageLinkException catch (e) {
+      if (!mounted || generation != _headerLoadGeneration) return;
+      setState(() => _loadingHeaderLink = false);
+      _toast(e.message);
+    } catch (_) {
+      if (!mounted || generation != _headerLoadGeneration) return;
+      setState(() => _loadingHeaderLink = false);
+      _toast('File dari link bukan gambar yang didukung');
+    }
+  }
+
+  Future<void> _pasteHeaderLink() async {
+    if (_loadingHeaderLink) return;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!mounted) return;
+      final text = data?.text?.trim() ?? '';
+      final uri = extractUrlFromText(text);
+      if (uri == null) {
+        _toast('Clipboard kosong atau tidak berisi link URL');
+        return;
+      }
+      _headerLinkController.text = uri.toString();
+      await _loadHeaderFromLink(uri.toString());
+    } catch (e) {
+      _toast('Gagal membaca clipboard: $e');
+    }
+  }
+
   void _clear({required bool isHeader}) {
     setState(() {
       if (isHeader) {
+        _headerLoadGeneration++;
+        _loadingHeaderLink = false;
         _header = null;
         _headerTransform = const HeaderTransform();
         _headerInteracting = false;
@@ -183,6 +256,12 @@ class _MergePageState extends State<MergePage> {
           picked: _header,
           onPick: () => _pick(isHeader: true),
           onClear: () => _clear(isHeader: true),
+          extraBottom: _HeaderLinkBar(
+            controller: _headerLinkController,
+            loading: _loadingHeaderLink,
+            onPaste: _pasteHeaderLink,
+            onSubmit: _loadHeaderFromLink,
+          ),
         ),
         const SizedBox(height: 16),
         _UploadCard(
@@ -345,6 +424,7 @@ class _UploadCard extends StatelessWidget {
     required this.picked,
     required this.onPick,
     required this.onClear,
+    this.extraBottom,
   });
 
   final int step;
@@ -355,6 +435,7 @@ class _UploadCard extends StatelessWidget {
   final _Picked? picked;
   final VoidCallback onPick;
   final VoidCallback onClear;
+  final Widget? extraBottom;
 
   @override
   Widget build(BuildContext context) {
@@ -483,8 +564,124 @@ class _UploadCard extends StatelessWidget {
                 ],
               ),
             ),
+          if (extraBottom != null) ...[
+            const SizedBox(height: 12),
+            extraBottom!,
+          ],
         ],
       ),
+    );
+  }
+}
+
+class _HeaderLinkBar extends StatelessWidget {
+  const _HeaderLinkBar({
+    required this.controller,
+    required this.loading,
+    required this.onPaste,
+    required this.onSubmit,
+  });
+
+  final TextEditingController controller;
+  final bool loading;
+  final VoidCallback onPaste;
+  final VoidCallback onSubmit;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final hasText = value.text.trim().isNotEmpty;
+
+        return Container(
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.link_rounded,
+                size: 20,
+                color: Brand.green,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: controller,
+                  enabled: !loading,
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.go,
+                  maxLines: 1,
+                  onSubmitted: (_) => onSubmit(),
+                  style: text.bodyMedium?.copyWith(color: Brand.ink),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    border: InputBorder.none,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                    hintText: 'Link Pinterest / URL gambar',
+                    hintStyle: text.bodyMedium
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ),
+              ),
+              if (hasText && !loading)
+                IconButton(
+                  tooltip: 'Bersihkan',
+                  onPressed: controller.clear,
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 18,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              const SizedBox(width: 4),
+              FilledButton.icon(
+                onPressed: loading ? null : (hasText ? onSubmit : onPaste),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Brand.green,
+                  foregroundColor: Brand.cream,
+                  disabledBackgroundColor: Brand.green.withValues(alpha: 0.7),
+                  disabledForegroundColor: Brand.cream,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  minimumSize: const Size(0, 40),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                icon: loading
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.2,
+                          color: Brand.orange,
+                        ),
+                      )
+                    : Icon(
+                        hasText
+                            ? Icons.arrow_forward_rounded
+                            : Icons.content_paste_rounded,
+                        size: 18,
+                        color: Brand.orange,
+                      ),
+                label: Text(
+                  loading ? 'Memuat' : (hasText ? 'Ambil' : 'Tempel'),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

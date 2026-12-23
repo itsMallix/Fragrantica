@@ -15,6 +15,7 @@ void main() {
 
     expect(find.text('Header'), findsOneWidget);
     expect(find.text('Footer'), findsOneWidget);
+    expect(find.text('Tempel'), findsOneWidget);
     expect(find.text('Preview'), findsOneWidget);
     expect(find.text('Export PNG HD'), findsOneWidget);
   });
