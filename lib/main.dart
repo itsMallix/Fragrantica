@@ -1,14 +1,16 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'footer_renderer.dart';
 import 'image_link_loader.dart';
 import 'image_merger.dart';
 import 'image_saver.dart';
+import 'notes_catalog.dart';
+import 'notes_footer_card.dart';
 
 /// Palet brand (sama dengan ikon aplikasi).
 class Brand {
@@ -103,10 +105,54 @@ class _MergePageState extends State<MergePage> {
   bool _loadingHeaderLink = false;
   int _headerLoadGeneration = 0;
 
+  FooterMode _footerMode = FooterMode.notes;
+  final TextEditingController _captionController = TextEditingController();
+  NotesCatalog? _catalog;
+  String? _catalogError;
+  final List<NoteItem> _selectedNotes = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCatalog();
+  }
+
   @override
   void dispose() {
     _headerLinkController.dispose();
+    _captionController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadCatalog() async {
+    setState(() => _catalogError = null);
+    try {
+      final catalog = await NotesCatalog.load();
+      if (!mounted) return;
+      setState(() => _catalog = catalog);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _catalogError = 'Gagal memuat katalog notes: $e');
+    }
+  }
+
+  void _toggleNote(NoteItem note) {
+    final index = _selectedNotes.indexWhere((n) => n.id == note.id);
+    if (index != -1) {
+      setState(() => _selectedNotes.removeAt(index));
+      return;
+    }
+    if (_selectedNotes.length >= FooterStyle.maxNotes) {
+      _toast(
+        'Maksimal ${FooterStyle.maxNotes} notes agar proporsi tetap rapi',
+      );
+      return;
+    }
+    setState(() => _selectedNotes.add(note));
+  }
+
+  void _clearNotes() {
+    setState(() => _selectedNotes.clear());
   }
 
   Future<void> _pick({required bool isHeader}) async {
@@ -216,13 +262,35 @@ class _MergePageState extends State<MergePage> {
 
   Future<void> _export() async {
     final header = _header;
-    final footer = _footer;
-    if (header == null || footer == null || _exporting) return;
-    setState(() => _exporting = true);
+    if (header == null || _exporting) return;
+
+    final Uint8List footerBytes;
+    if (_footerMode == FooterMode.notes) {
+      if (_selectedNotes.isEmpty && _captionController.text.trim().isEmpty) {
+        return;
+      }
+      setState(() => _exporting = true);
+      try {
+        footerBytes = await renderFragranticaFooterPng(
+          caption: _captionController.text,
+          notes: _selectedNotes,
+        );
+      } catch (e) {
+        if (mounted) setState(() => _exporting = false);
+        _toast('Gagal merender footer: $e');
+        return;
+      }
+    } else {
+      final footer = _footer;
+      if (footer == null) return;
+      setState(() => _exporting = true);
+      footerBytes = footer.bytes;
+    }
+
     try {
       final merged = await mergeImages(
         header: header.bytes,
-        footer: footer.bytes,
+        footer: footerBytes,
         headerTransform: _headerTransform,
       );
       final name = 'fragrantica_${DateTime.now().millisecondsSinceEpoch}.png';
@@ -264,15 +332,22 @@ class _MergePageState extends State<MergePage> {
           ),
         ),
         const SizedBox(height: 16),
-        _UploadCard(
-          step: 2,
-          title: 'Footer',
-          subtitle: 'Panel notes, bagian bawah',
-          icon: Icons.add_photo_alternate_rounded,
-          aspect: MergeLayout.footerAspect,
-          picked: _footer,
-          onPick: () => _pick(isHeader: false),
-          onClear: () => _clear(isHeader: false),
+        NotesFooterCard(
+          stepBadge: const _StepBadge(2),
+          mode: _footerMode,
+          onModeChanged: (mode) => setState(() => _footerMode = mode),
+          captionController: _captionController,
+          catalog: _catalog,
+          catalogError: _catalogError,
+          onRetryCatalog: _loadCatalog,
+          selectedNotes: _selectedNotes,
+          onToggleNote: _toggleNote,
+          onClearNotes: _clearNotes,
+          imageModeBuilder: (_) => _FooterImageUploadBody(
+            picked: _footer,
+            onPick: () => _pick(isHeader: false),
+            onClear: () => _clear(isHeader: false),
+          ),
         ),
       ],
     );
@@ -280,6 +355,10 @@ class _MergePageState extends State<MergePage> {
     final preview = _PreviewCard(
       header: _header,
       footer: _footer,
+      footerMode: _footerMode,
+      captionController: _captionController,
+      selectedNotes: _selectedNotes,
+      onRemoveNote: _toggleNote,
       headerTransform: _headerTransform,
       onHeaderTransformChanged: (t) => setState(() => _headerTransform = t),
       onHeaderInteractingChanged: (v) {
@@ -353,13 +432,13 @@ class _Header extends StatelessWidget {
           width: 56,
           height: 56,
           decoration: BoxDecoration(
-            color: Brand.green,
+            color: Colors.white,
             borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: scheme.outlineVariant),
           ),
-          child: const Icon(
-            Icons.dock_rounded,
-            color: Brand.orange,
-            size: 32,
+          child: Image.asset(
+            'assets/icon/icon_foreground.png',
+            filterQuality: FilterQuality.medium,
           ),
         ),
         const SizedBox(width: 14),
@@ -792,10 +871,125 @@ class _DashedBorderPainter extends CustomPainter {
       old.color != color || old.radius != radius;
 }
 
+class _FooterImageUploadBody extends StatelessWidget {
+  const _FooterImageUploadBody({
+    required this.picked,
+    required this.onPick,
+    required this.onClear,
+  });
+
+  final _Picked? picked;
+  final VoidCallback onPick;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final picked = this.picked;
+    final lowRes = picked != null && picked.width < MergeLayout.width;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AspectRatio(
+          aspectRatio: MergeLayout.footerAspect,
+          child: picked == null
+              ? _DropZone(
+                  title: 'Footer',
+                  icon: Icons.add_photo_alternate_rounded,
+                  onTap: onPick,
+                )
+              : ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: Image.memory(
+                    picked.bytes,
+                    fit: BoxFit.cover,
+                    alignment: Alignment.topCenter,
+                    filterQuality: FilterQuality.medium,
+                  ),
+                ),
+        ),
+        if (picked != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 12, 0, 2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${picked.name}  ·  ${picked.width}×${picked.height}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ),
+                if (lowRes) ...[
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message:
+                        'Lebar < ${MergeLayout.width.toInt()}px, akan di-upscale (agak buram)',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            size: 14,
+                            color: scheme.onSecondaryContainer,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Resolusi kecil',
+                            style: text.labelSmall?.copyWith(
+                              color: scheme.onSecondaryContainer,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 4),
+                IconButton.filledTonal(
+                  tooltip: 'Ganti',
+                  onPressed: onPick,
+                  style: IconButton.styleFrom(
+                    backgroundColor: scheme.primaryContainer,
+                    foregroundColor: Brand.green,
+                  ),
+                  icon: const Icon(Icons.swap_horiz_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Hapus',
+                  onPressed: onClear,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class _PreviewCard extends StatelessWidget {
   const _PreviewCard({
     required this.header,
     required this.footer,
+    required this.footerMode,
+    required this.captionController,
+    required this.selectedNotes,
+    required this.onRemoveNote,
     required this.headerTransform,
     required this.onHeaderTransformChanged,
     required this.onHeaderInteractingChanged,
@@ -805,6 +999,10 @@ class _PreviewCard extends StatelessWidget {
 
   final _Picked? header;
   final _Picked? footer;
+  final FooterMode footerMode;
+  final TextEditingController captionController;
+  final List<NoteItem> selectedNotes;
+  final ValueChanged<NoteItem> onRemoveNote;
   final HeaderTransform headerTransform;
   final ValueChanged<HeaderTransform> onHeaderTransformChanged;
   final ValueChanged<bool> onHeaderInteractingChanged;
@@ -816,147 +1014,207 @@ class _PreviewCard extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final header = this.header;
     final footer = this.footer;
-    final ready = header != null && footer != null;
 
-    final Widget content;
-    if (ready) {
-      content = DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x66000000),
-              blurRadius: 24,
-              offset: Offset(0, 10),
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: captionController,
+      builder: (context, captionValue, _) {
+        final caption = captionValue.text;
+        final hasNotesFooter =
+            selectedNotes.isNotEmpty || caption.trim().isNotEmpty;
+        final hasFooter =
+            footerMode == FooterMode.notes ? hasNotesFooter : footer != null;
+        final canExport = header != null && hasFooter;
+        final showCanvas = header != null || hasFooter;
+
+        final Widget content;
+        if (showCanvas) {
+          content = DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x66000000),
+                  blurRadius: 24,
+                  offset: Offset(0, 10),
+                ),
+              ],
             ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(20),
-          child: ColoredBox(
-            color: Colors.white,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final viewW = constraints.maxWidth;
-                final widgetScale = viewW / MergeLayout.width;
-                final headerViewH = MergeLayout.headerHeight * widgetScale;
-                final footerViewH = constraints.maxHeight - headerViewH;
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: ColoredBox(
+                color: Colors.white,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final viewW = constraints.maxWidth;
+                    final widgetScale = viewW / MergeLayout.width;
+                    final headerViewH = MergeLayout.headerHeight * widgetScale;
+                    final footerViewH = constraints.maxHeight - headerViewH;
 
-                return Column(
-                  children: [
-                    SizedBox(
-                      width: viewW,
-                      height: headerViewH,
-                      child: _AdjustableHeaderPreview(
-                        header: header,
-                        transform: headerTransform,
-                        onTransformChanged: onHeaderTransformChanged,
-                        onInteractingChanged: onHeaderInteractingChanged,
-                      ),
-                    ),
-                    SizedBox(
-                      width: viewW,
-                      height: footerViewH,
-                      child: Image.memory(
+                    final Widget headerSlot = header != null
+                        ? _AdjustableHeaderPreview(
+                            header: header,
+                            transform: headerTransform,
+                            onTransformChanged: onHeaderTransformChanged,
+                            onInteractingChanged: onHeaderInteractingChanged,
+                          )
+                        : Container(
+                            color: Brand.greenSoft,
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.all(16),
+                            child: Text(
+                              'Header · ${MergeLayout.headerHeight.toInt()}px\nUpload atau tempel link di langkah 1',
+                              textAlign: TextAlign.center,
+                              style: text.labelLarge?.copyWith(
+                                color: Brand.cream.withValues(alpha: 0.75),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          );
+
+                    final Widget footerSlot;
+                    if (footerMode == FooterMode.notes) {
+                      footerSlot = FragranticaFooterBox(
+                        caption: caption,
+                        notes: selectedNotes,
+                        onRemoveNote: onRemoveNote,
+                      );
+                    } else if (footer != null) {
+                      footerSlot = Image.memory(
                         footer.bytes,
                         fit: BoxFit.cover,
                         alignment: Alignment.topCenter,
                         filterQuality: FilterQuality.medium,
                         gaplessPlayback: true,
+                      );
+                    } else {
+                      footerSlot = Container(
+                        color: Brand.greenSoft,
+                        alignment: Alignment.center,
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                          'Footer · ${MergeLayout.footerHeight.toInt()}px\nUpload gambar di langkah 2',
+                          textAlign: TextAlign.center,
+                          style: text.labelLarge?.copyWith(
+                            color: Brand.cream.withValues(alpha: 0.75),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      );
+                    }
+
+                    return Column(
+                      children: [
+                        SizedBox(
+                          width: viewW,
+                          height: headerViewH,
+                          child: headerSlot,
+                        ),
+                        SizedBox(
+                          width: viewW,
+                          height: footerViewH,
+                          child: footerSlot,
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ),
+          );
+        } else {
+          content = const _GhostLayout();
+        }
+
+        return Container(
+          decoration: BoxDecoration(
+            color: Brand.green,
+            borderRadius: BorderRadius.circular(28),
+          ),
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 2, 0, 12),
+                child: Row(
+                  children: [
+                    const _PreviewBadge(),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Preview',
+                        style: text.titleMedium?.copyWith(
+                          color: Brand.cream,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.lock_rounded,
+                            size: 13,
+                            color: Brand.orange,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '${MergeLayout.width.toInt()}×${MergeLayout.height.toInt()}',
+                            style: text.labelMedium?.copyWith(
+                              color: Brand.cream,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
-                );
-              },
-            ),
-          ),
-        ),
-      );
-    } else {
-      content = const _GhostLayout();
-    }
-
-    return Container(
-      decoration: BoxDecoration(
-        color: Brand.green,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 2, 0, 12),
-            child: Row(
-              children: [
-                const _PreviewBadge(),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    'Preview',
-                    style: text.titleMedium?.copyWith(
-                      color: Brand.cream,
-                      fontWeight: FontWeight.w700,
-                    ),
+                ),
+              ),
+              AspectRatio(
+                aspectRatio: MergeLayout.canvasAspect,
+                child: content,
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: canExport && !exporting ? onExport : null,
+                style: FilledButton.styleFrom(
+                  backgroundColor: Brand.orange,
+                  foregroundColor: Brand.ink,
+                  disabledBackgroundColor: Colors.white.withValues(alpha: 0.12),
+                  disabledForegroundColor: Colors.white.withValues(alpha: 0.4),
+                  minimumSize: const Size.fromHeight(56),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.lock_rounded,
-                          size: 13, color: Brand.orange),
-                      const SizedBox(width: 5),
-                      Text(
-                        '${MergeLayout.width.toInt()}×${MergeLayout.height.toInt()}',
-                        style: text.labelMedium?.copyWith(
-                          color: Brand.cream,
-                          fontWeight: FontWeight.w600,
+                icon: exporting
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.5,
+                          color: Brand.ink,
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+                      )
+                    : const Icon(Icons.download_rounded),
+                label: const Text('Export PNG HD'),
+              ),
+            ],
           ),
-          AspectRatio(
-            aspectRatio: MergeLayout.canvasAspect,
-            child: content,
-          ),
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: ready && !exporting ? onExport : null,
-            style: FilledButton.styleFrom(
-              backgroundColor: Brand.orange,
-              foregroundColor: Brand.ink,
-              disabledBackgroundColor: Colors.white.withValues(alpha: 0.12),
-              disabledForegroundColor: Colors.white.withValues(alpha: 0.4),
-              minimumSize: const Size.fromHeight(56),
-              shape: const StadiumBorder(),
-              textStyle:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-            ),
-            icon: exporting
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.5,
-                      color: Brand.ink,
-                    ),
-                  )
-                : const Icon(Icons.download_rounded),
-            label: const Text('Export PNG HD'),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
